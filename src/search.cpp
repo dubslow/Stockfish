@@ -25,7 +25,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <thread>
+#include <unistd.h>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -794,7 +798,7 @@ Value Search::Worker::search(
         // Step 2. Check for aborted search or immediate draw
         if (threads.stop.load(std::memory_order_relaxed) || pos.is_draw(ss->ply)
             || ss->ply >= MAX_PLY)
-            return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : value_draw(nodes);
+            return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos, depth) : value_draw(nodes);
 
         // Step 3. Mate distance pruning. Even if we mate at the next move our score
         // would be at best mate_in(ss->ply + 1), but if alpha is already bigger because
@@ -843,7 +847,7 @@ Value Search::Worker::search(
         // Never assume anything about values stored in TT
         unadjustedStaticEval = ttData.eval;
         if (!is_valid(unadjustedStaticEval))
-            unadjustedStaticEval = evaluate(pos);
+            unadjustedStaticEval = evaluate(pos, depth);
 
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
@@ -854,7 +858,7 @@ Value Search::Worker::search(
     }
     else
     {
-        unadjustedStaticEval = evaluate(pos);
+        unadjustedStaticEval = evaluate(pos, depth);
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         // Static evaluation is saved as it was before adjustment by correction history
@@ -1728,7 +1732,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     // Step 2. Check for an immediate draw or maximum ply reached
     if (pos.is_draw(ss->ply) || ss->ply >= MAX_PLY)
-        return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : VALUE_DRAW;
+        return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos, 0) : VALUE_DRAW;
 
     assert(0 <= ss->ply && ss->ply < MAX_PLY);
 
@@ -1760,7 +1764,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             unadjustedStaticEval = ttData.eval;
 
             if (!is_valid(unadjustedStaticEval))
-                unadjustedStaticEval = evaluate(pos);
+                unadjustedStaticEval = evaluate(pos, 0);
 
             ss->staticEval = bestValue =
               to_corrected_static_eval(unadjustedStaticEval, correctionValue);
@@ -1772,7 +1776,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         }
         else
         {
-            unadjustedStaticEval = evaluate(pos);
+            unadjustedStaticEval = evaluate(pos, 0);
             ss->staticEval       = bestValue =
               to_corrected_static_eval(unadjustedStaticEval, correctionValue);
         }
@@ -1927,11 +1931,67 @@ TimePoint Search::Worker::elapsed() const {
     return main_manager()->tm.elapsed([this]() { return threads.nodes_searched(); });
 }
 
+namespace {
+// Research instrumentation (TREE_SAMPLE_DIR, TREE_SAMPLE_P): write a random sample of the positions whose static
+// evaluation the search computes afresh, keeping only quiet ones (the side to move has no capture or queen
+// promotion that wins material by SEE), with one legal non-capturing move. Never touches the search state.
+struct TreeSampler {
+    std::FILE* f         = nullptr;
+    uint64_t   rng       = 0;
+    uint64_t   threshold = 0;
+    bool       init      = false;
+    void       setup() {
+        init = true;
+        const char* dir = std::getenv("TREE_SAMPLE_DIR");
+        const char* pr  = std::getenv("TREE_SAMPLE_P");
+        if (!dir || !pr)
+            return;
+        const uint64_t id = uint64_t(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        rng               = id ^ (uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) * 0x9E3779B97F4A7C15ULL) ^ (uint64_t(getpid()) << 32);
+        threshold         = uint64_t(std::atof(pr) * 18446744073709551615.0);
+        f = std::fopen((std::string(dir) + "/" + std::to_string(getpid()) + "_" + std::to_string(id % 1000003) + ".txt").c_str(), "a");
+    }
+    uint64_t next() {
+        rng += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = rng;
+        z          = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z          = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    ~TreeSampler() {
+        if (f)
+            std::fclose(f);
+    }
+};
+thread_local TreeSampler treeSampler;
 
-// Evaluate the current position of the game tree, from the point of view of
-// the side to move.
-Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+void tree_sample(const Position& pos, Value v, uint depth) {
+    TreeSampler& T = treeSampler;
+    if (!T.init)
+        T.setup();
+    if (!T.f || T.next() >= T.threshold / (depth + 1) || pos.checkers())
+        return;
+    for (const auto& m : MoveList<CAPTURES>(pos))
+        if (pos.legal(m) && pos.see_ge(m, 1))
+            return;
+    Move quiet = Move::none();
+    for (const auto& m : MoveList<QUIETS>(pos))
+        if (pos.legal(m) && m.type_of() == NORMAL)
+        {
+            quiet = m;
+            break;
+        }
+    if (!quiet)
+        return;
+    std::fprintf(T.f, "%s\t%s\t%d\t%d\n", pos.fen().c_str(), UCIEngine::move(quiet, false).c_str(), int(v),
+                 int(pos.captured_piece() != NO_PIECE));
+}
+}
+
+Value Search::Worker::evaluate(const Position& pos, uint depth) {
+    const Value v = Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+    tree_sample(pos, v, depth);
+    return v;
 }
 
 namespace {
