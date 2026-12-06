@@ -728,7 +728,7 @@ void Search::Worker::clear() {
     refreshTable.clear(network[numaAccessToken]);
 }
 
-
+void tree_sample(const Position& pos, Value eval, uint depth, Move bestMove);
 // Main search function for both PV and non-PV nodes
 template<NodeType nodeType>
 Value Search::Worker::search(
@@ -798,7 +798,7 @@ Value Search::Worker::search(
         // Step 2. Check for aborted search or immediate draw
         if (threads.stop.load(std::memory_order_relaxed) || pos.is_draw(ss->ply)
             || ss->ply >= MAX_PLY)
-            return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos, depth) : value_draw(nodes);
+            return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : value_draw(nodes);
 
         // Step 3. Mate distance pruning. Even if we mate at the next move our score
         // would be at best mate_in(ss->ply + 1), but if alpha is already bigger because
@@ -847,7 +847,7 @@ Value Search::Worker::search(
         // Never assume anything about values stored in TT
         unadjustedStaticEval = ttData.eval;
         if (!is_valid(unadjustedStaticEval))
-            unadjustedStaticEval = evaluate(pos, depth);
+            unadjustedStaticEval = evaluate(pos);
 
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
@@ -858,7 +858,7 @@ Value Search::Worker::search(
     }
     else
     {
-        unadjustedStaticEval = evaluate(pos, depth);
+        unadjustedStaticEval = evaluate(pos);
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         // Static evaluation is saved as it was before adjustment by correction history
@@ -1666,6 +1666,7 @@ moves_loop:  // When in check, search starts here
                                             : BOUND_UPPER,
                        moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
                        unadjustedStaticEval, tt.generation());
+    tree_sample(pos, unadjustedStaticEval, depth, bestMove);
 
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
@@ -1732,7 +1733,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     // Step 2. Check for an immediate draw or maximum ply reached
     if (pos.is_draw(ss->ply) || ss->ply >= MAX_PLY)
-        return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos, 0) : VALUE_DRAW;
+        return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : VALUE_DRAW;
 
     assert(0 <= ss->ply && ss->ply < MAX_PLY);
 
@@ -1764,7 +1765,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             unadjustedStaticEval = ttData.eval;
 
             if (!is_valid(unadjustedStaticEval))
-                unadjustedStaticEval = evaluate(pos, 0);
+                unadjustedStaticEval = evaluate(pos);
 
             ss->staticEval = bestValue =
               to_corrected_static_eval(unadjustedStaticEval, correctionValue);
@@ -1776,7 +1777,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         }
         else
         {
-            unadjustedStaticEval = evaluate(pos, 0);
+            unadjustedStaticEval = evaluate(pos);
             ss->staticEval       = bestValue =
               to_corrected_static_eval(unadjustedStaticEval, correctionValue);
         }
@@ -1912,6 +1913,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), pvHit,
                    bestValue >= beta ? BOUND_LOWER : BOUND_UPPER, DEPTH_QS, bestMove,
                    unadjustedStaticEval, tt.generation());
+    tree_sample(pos, unadjustedStaticEval, 0, bestMove);
 
     // The search is now complete
     assert(-VALUE_INFINITE < bestValue && bestValue < VALUE_INFINITE);
@@ -1964,12 +1966,15 @@ struct TreeSampler {
     }
 };
 thread_local TreeSampler treeSampler;
+}
 
-void tree_sample(const Position& pos, Value v, uint depth) {
+void tree_sample(const Position& pos, Value eval, uint depth, Move bestMove) {
     TreeSampler& T = treeSampler;
     if (!T.init)
         T.setup();
-    if (!T.f || T.next() >= T.threshold / (depth + 1) || pos.checkers())
+    if (!T.f || depth > 2 || T.next() >= T.threshold || pos.checkers())
+        return;
+    if (bestMove.is_ok() && pos.capture_stage(bestMove))
         return;
     for (const auto& m : MoveList<CAPTURES>(pos))
         if (pos.legal(m) && pos.see_ge(m, 1))
@@ -1983,15 +1988,14 @@ void tree_sample(const Position& pos, Value v, uint depth) {
         }
     if (!quiet)
         return;
-    std::fprintf(T.f, "%s\t%s\t%d\t%d\n", pos.fen().c_str(), UCIEngine::move(quiet, false).c_str(), int(v),
+    if (bestMove.is_ok())
+        quiet = bestMove;
+    std::fprintf(T.f, "%s\t%s\t%d\t%d\n", pos.fen().c_str(), UCIEngine::move(quiet, false).c_str(), int(eval),
                  int(pos.captured_piece() != NO_PIECE));
 }
-}
 
-Value Search::Worker::evaluate(const Position& pos, uint depth) {
-    const Value v = Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
-    tree_sample(pos, v, depth);
-    return v;
+Value Search::Worker::evaluate(const Position& pos) {
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
 }
 
 namespace {
